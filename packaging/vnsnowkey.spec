@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vnsnowkey
-Version:        3.0.0
+Version:        3.0.1
 Release:        1
 Summary:        Vietnamese Input Method for Linux Wayland and X11
 
@@ -227,6 +227,10 @@ fi
 %{_datadir}/icons/hicolor/scalable/status/vnsnowkey-en-symbolic.svg
 
 %changelog
+* Mon Dec 07 2026 VNSnowKey Contributors <vnsnowkey@localhost> - 3.0.1-1
+- Fix Hyprland GameMode (zwp_input_method_manager_v2 in vnsnowkey-im, auto-spawn on Hyprland/Sway, activewindow PID/xwayland resolution, and hidden-cursor confirmation on Hyprland/Sway XWayland).
+- Fix X11 session switch stale DISPLAY (#4), X11/GNOME XKB event watchdog (#3), and multi-device XISlaveKeyboard overlay consistency for Super+<key> and USB hotplug (#2).
+
 * Mon Nov 30 2026 VNSnowKey Contributors <vnsnowkey@localhost> - 3.0.0-1
 - Introduce privilege-separated system I/O daemon (vnsnowkey-sysd) running as sandboxed 'vnsnowkey' system user with SO_PEERCRED, systemd-logind seat check, and /proc/<pid>/exe validation; zero IPC latency overhead on hot typing path.
 - Remove udev uaccess ACLs on /dev/input/event* and /dev/uinput and stop adding regular desktop users to 'input' group across all distros.

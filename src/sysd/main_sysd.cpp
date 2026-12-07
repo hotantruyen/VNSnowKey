@@ -37,7 +37,7 @@ int main(int argc, char* argv[]) {
         if (arg == "--socket" && i + 1 < argc) {
             socketPath = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "VNSnowKey Privileged Input/Engine Daemon (vnsnowkey-sysd) v3.0.0\n"
+            std::cout << "VNSnowKey Privileged Input/Engine Daemon (vnsnowkey-sysd) v3.0.1\n"
                       << "Usage: vnsnowkey-sysd [--socket <path>]\n";
             return 0;
         }

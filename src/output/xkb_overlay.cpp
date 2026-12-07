@@ -430,16 +430,52 @@ std::string XkbOverlay::resolveX11Display() {
     if (xwayland_env::isIsolatedTestEnv()) {
         return {};
     }
-    if (const char* x11Disp = std::getenv("DISPLAY"); x11Disp && x11Disp[0] != '\0') {
-        xwayland_env::ensureXAuthorityEnv(false);
-        return std::string(x11Disp);
+    return xwayland_env::resolveLiveX11Display();
+}
+
+std::vector<int> XkbOverlay::listX11KeyboardDeviceIds(const std::string& disp) {
+    std::vector<int> ids;
+    if (disp.empty() || xwayland_env::isIsolatedTestEnv()) {
+        return ids;
     }
-    std::string discovered = xwayland_env::discoverX11SocketDisplay();
-    if (!discovered.empty()) {
-        ::setenv("DISPLAY", discovered.c_str(), 0);
-        xwayland_env::ensureXAuthorityEnv(false);
+    void* libX11 = ::dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    void* libXi = ::dlopen("libXi.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (!libX11 || !libXi) {
+        if (libXi) ::dlclose(libXi);
+        if (libX11) ::dlclose(libX11);
+        return ids;
     }
-    return discovered;
+    struct XiDevInfoAbi {
+        int deviceid;
+        const char* name;
+        int use;
+        int attachment;
+        int enabled;
+        int num_classes;
+        void* classes;
+    };
+    auto pXOpenDisplay = reinterpret_cast<void* (*)(const char*)>(::dlsym(libX11, "XOpenDisplay"));
+    auto pXCloseDisplay = reinterpret_cast<int (*)(void*)>(::dlsym(libX11, "XCloseDisplay"));
+    auto pXIQueryDevice = reinterpret_cast<XiDevInfoAbi* (*)(void*, int, int*)>(::dlsym(libXi, "XIQueryDevice"));
+    auto pXIFreeDeviceInfo = reinterpret_cast<void (*)(XiDevInfoAbi*)>(::dlsym(libXi, "XIFreeDeviceInfo"));
+    if (pXOpenDisplay && pXCloseDisplay && pXIQueryDevice && pXIFreeDeviceInfo) {
+        if (void* dpy = pXOpenDisplay(disp.c_str())) {
+            int n = 0;
+            // XIAllDevices == 0; XISlaveKeyboard == 4
+            if (XiDevInfoAbi* devs = pXIQueryDevice(dpy, 0, &n)) {
+                for (int i = 0; i < n; ++i) {
+                    if (devs[i].use == 4 && devs[i].enabled != 0) {
+                        ids.push_back(devs[i].deviceid);
+                    }
+                }
+                pXIFreeDeviceInfo(devs);
+            }
+            pXCloseDisplay(dpy);
+        }
+    }
+    ::dlclose(libXi);
+    ::dlclose(libX11);
+    return ids;
 }
 
 std::optional<bool> XkbOverlay::queryX11CapsLockState() {
@@ -500,7 +536,7 @@ bool XkbOverlay::keymapTextHasVnsnowkeyOverlay(const std::string& dumpedKeymap, 
     return false;
 }
 
-XkbLiveStatus XkbOverlay::probeX11KeymapStatus(std::string* missingDetails) {
+XkbLiveStatus XkbOverlay::probeX11KeymapStatus(std::string* missingDetails, bool checkSlaveDevices) {
     if (xwayland_env::isIsolatedTestEnv()) {
         return XkbLiveStatus::WaylandUnverifiedNoXDisplay;
     }
@@ -526,10 +562,29 @@ XkbLiveStatus XkbOverlay::probeX11KeymapStatus(std::string* missingDetails) {
         if (missingDetails) *missingDetails = "xkbcomp không đọc được keymap từ DISPLAY=" + disp;
         return XkbLiveStatus::InactiveOverlayMissing;
     }
-    if (keymapTextHasVnsnowkeyOverlay(dumped, missingDetails)) {
-        return XkbLiveStatus::VerifiedActive;
+    if (!keymapTextHasVnsnowkeyOverlay(dumped, missingDetails)) {
+        return XkbLiveStatus::InactiveOverlayMissing;
     }
-    return XkbLiveStatus::InactiveOverlayMissing;
+    if (checkSlaveDevices) {
+        const auto slaveIds = listX11KeyboardDeviceIds(disp);
+        for (int devId : slaveIds) {
+            std::string devDump;
+            int devRc = -1;
+            std::string devCmd = "DISPLAY='" + disp + "' xkbcomp -i " + std::to_string(devId) + " \"$DISPLAY\" - 2>/dev/null";
+            if (!runPipeRead(devCmd.c_str(), devDump, &devRc) || devDump.empty()) {
+                continue;
+            }
+            std::string slaveMissing;
+            if (!keymapTextHasVnsnowkeyOverlay(devDump, &slaveMissing)) {
+                if (missingDetails) {
+                    *missingDetails = "device id=" + std::to_string(devId) + " thiếu: " +
+                                      (slaveMissing.empty() ? "agrave" : slaveMissing);
+                }
+                return XkbLiveStatus::InactiveOverlayMissing;
+            }
+        }
+    }
+    return XkbLiveStatus::VerifiedActive;
 }
 
 bool XkbOverlay::parseGnomeInputSources(const std::string& gsettingsOutput, std::string& outLayout, std::string& outVariant) {
@@ -686,15 +741,59 @@ bool XkbOverlay::applyX11XkbOverlay(const std::string& xkbConfigDir) {
         return false;
     }
     std::string dir = xkbConfigDir.empty() ? defaultXkbConfigDir() : xkbConfigDir;
+    ::setenv("DISPLAY", disp.c_str(), 1);
     ::setenv("VNSNOWKEY_XKB_DIR_TMP", dir.c_str(), 1);
-    int rc = std::system(
-        "sh -c '"
-        "if command -v setxkbmap >/dev/null 2>&1 && "
-        "   setxkbmap -print 2>/dev/null | xkbcomp -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$DISPLAY\" >/dev/null 2>&1; then "
-        "  exit 0; "
-        "fi; "
-        "printf \"xkb_keymap {\\n  xkb_keycodes { include \\\"evdev+aliases(qwerty)\\\" };\\n  xkb_types { include \\\"complete\\\" };\\n  xkb_compat { include \\\"complete\\\" };\\n  xkb_symbols { include \\\"pc+us+inet(evdev)\\\" };\\n};\\n\" | xkbcomp -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$DISPLAY\" >/dev/null 2>&1"
-        "' >/dev/null 2>&1");
+
+    const auto slaveIds = listX11KeyboardDeviceIds(disp);
+    std::string tmpXkm;
+    if (!slaveIds.empty()) {
+        std::string tmpl = xwayland_env::resolveRuntimeDir() + "/vnsnowkey-overlay-XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        int tmpFd = ::mkstemp(buf.data());
+        if (tmpFd >= 0) {
+            ::close(tmpFd);
+            tmpXkm = std::string(buf.data()) + ".xkm";
+            std::filesystem::remove(buf.data());
+        }
+    }
+
+    int rc = -1;
+    if (!tmpXkm.empty()) {
+        ::setenv("VNSNOWKEY_XKM_TMP", tmpXkm.c_str(), 1);
+        rc = std::system(
+            "sh -c '"
+            "if command -v setxkbmap >/dev/null 2>&1 && "
+            "   setxkbmap -print 2>/dev/null | xkbcomp -xkm -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$VNSNOWKEY_XKM_TMP\" >/dev/null 2>&1; then "
+            "  xkbcomp \"$VNSNOWKEY_XKM_TMP\" \"$DISPLAY\" >/dev/null 2>&1; "
+            "  exit $?; "
+            "fi; "
+            "printf \"xkb_keymap {\\n  xkb_keycodes { include \\\"evdev+aliases(qwerty)\\\" };\\n  xkb_types { include \\\"complete\\\" };\\n  xkb_compat { include \\\"complete\\\" };\\n  xkb_symbols { include \\\"pc+us+inet(evdev)\\\" };\\n};\\n\" | xkbcomp -xkm -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$VNSNOWKEY_XKM_TMP\" >/dev/null 2>&1 && "
+            "xkbcomp \"$VNSNOWKEY_XKM_TMP\" \"$DISPLAY\" >/dev/null 2>&1"
+            "' >/dev/null 2>&1");
+        if (rc == 0 && std::filesystem::exists(tmpXkm)) {
+            for (int devId : slaveIds) {
+                std::string devCmd = "DISPLAY='" + disp + "' xkbcomp -i " + std::to_string(devId) +
+                                     " \"$VNSNOWKEY_XKM_TMP\" \"$DISPLAY\" >/dev/null 2>&1";
+                int devRc = std::system(devCmd.c_str());
+                (void)devRc;
+            }
+        }
+        ::unsetenv("VNSNOWKEY_XKM_TMP");
+        std::error_code ec;
+        std::filesystem::remove(tmpXkm, ec);
+    }
+
+    if (rc != 0) {
+        rc = std::system(
+            "sh -c '"
+            "if command -v setxkbmap >/dev/null 2>&1 && "
+            "   setxkbmap -print 2>/dev/null | xkbcomp -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$DISPLAY\" >/dev/null 2>&1; then "
+            "  exit 0; "
+            "fi; "
+            "printf \"xkb_keymap {\\n  xkb_keycodes { include \\\"evdev+aliases(qwerty)\\\" };\\n  xkb_types { include \\\"complete\\\" };\\n  xkb_compat { include \\\"complete\\\" };\\n  xkb_symbols { include \\\"pc+us+inet(evdev)\\\" };\\n};\\n\" | xkbcomp -I\"$VNSNOWKEY_XKB_DIR_TMP\" - \"$DISPLAY\" >/dev/null 2>&1"
+            "' >/dev/null 2>&1");
+    }
     ::unsetenv("VNSNOWKEY_XKB_DIR_TMP");
     return rc == 0;
 }

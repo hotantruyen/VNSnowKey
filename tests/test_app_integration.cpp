@@ -651,6 +651,21 @@ void testGameModeSystemSignalFusionAndMonitor(const std::string& tmpDir) {
         mon.setDesktopCursorState(false, false);
         mon.setCompositorIsGnome(false);
 
+        // Verify Hyprland/Sway hidden-cursor confirmation & Wayland vs XWayland focus suppression
+        mon.setGameModeActive(false, "");
+        mon.setCompositorNeedsHiddenCursorConfirm(true);
+        mon.setCompositorXWaylandActive(false, true);
+        mon.setGameModeActive(true, "minecraft");
+        EXPECT_BOOL_EQ(mon.isChatActive(), false);
+        mon.setWaylandImState(true, true);
+        EXPECT_BOOL_EQ(mon.isChatActive(), true);
+        EXPECT_BOOL_EQ(lastSrc == GameSignalSource::WaylandInputMethod, true);
+        mon.setWaylandImState(false, true);
+        EXPECT_BOOL_EQ(mon.isChatActive(), false);
+        mon.setWaylandImState(false, false);
+        mon.setCompositorXWaylandActive(true, true);
+        mon.setCompositorNeedsHiddenCursorConfirm(false);
+
         // Switching focus to a non-GameMode app disables monitoring cleanly
         mon.setGameModeActive(false, "firefox");
         EXPECT_BOOL_EQ(mon.isGameModeActive(), false);
@@ -747,16 +762,20 @@ void testMultiDesktopFocusBackendsAndParsers() {
         EXPECT_BOOL_EQ(parseHyprlandActiveWindowLine("workspace>>2", cls, cap), false);
     }
 
-    // 3. Hyprland activewindow JSON parser
+    // 3. Hyprland activewindow JSON parser (including xwayland & pid)
     {
         std::string cls, cap, wid;
+        bool isXw = true;
+        unsigned long pidVal = 0;
         EXPECT_BOOL_EQ(
             parseHyprlandActiveWindowJson(
-                R"({"address":"0x1234","class":"minecraft","title":"Minecraft* 26.3 - Chơi đơn"})",
-                cls, cap, wid),
+                R"({"address":"0x1234","class":"minecraft","title":"Minecraft* 26.3 - Chơi đơn","xwayland":false,"pid":4242})",
+                cls, cap, wid, &isXw, &pidVal),
             true);
         EXPECT_BOOL_EQ(cls == "minecraft", true);
         EXPECT_BOOL_EQ(wid == "0x1234", true);
+        EXPECT_BOOL_EQ(isXw, false);
+        EXPECT_BOOL_EQ(pidVal == 4242ul, true);
     }
 
     // 4. Sway i3-IPC window focus event parser (Wayland app_id + XWayland window_properties.class)
@@ -818,6 +837,16 @@ void testMultiDesktopFocusBackendsAndParsers() {
             xs << "";
         }
         EXPECT_STR_EQ(xwayland_env::discoverX11SocketDisplay(x11Dir), ":0");
+        EXPECT_BOOL_EQ(xwayland_env::isX11DisplaySocketLive(":0", x11Dir), true);
+        EXPECT_BOOL_EQ(xwayland_env::isX11DisplaySocketLive(":1", x11Dir), false);
+        std::filesystem::remove(x11Dir + "/X0");
+        {
+            std::ofstream xs1(x11Dir + "/X1");
+            xs1 << "";
+        }
+        EXPECT_BOOL_EQ(xwayland_env::isX11DisplaySocketLive(":0", x11Dir), false);
+        EXPECT_BOOL_EQ(xwayland_env::isX11DisplaySocketLive(":1", x11Dir), true);
+        EXPECT_STR_EQ(xwayland_env::discoverX11SocketDisplay(x11Dir), ":1");
 
         const char* prevQpa = std::getenv("QT_QPA_PLATFORM");
         std::string savedQpa = prevQpa ? std::string(prevQpa) : std::string();

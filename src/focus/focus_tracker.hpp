@@ -50,7 +50,9 @@ bool parseHyprlandActiveWindowJson(
     const std::string& jsonStr,
     std::string& outAppClass,
     std::string& outCaption,
-    std::string& outWindowId);
+    std::string& outWindowId,
+    bool* outIsXWayland = nullptr,
+    unsigned long* outPid = nullptr);
 
 bool parseSwayWindowEventJson(
     const std::string& jsonStr,
@@ -117,6 +119,10 @@ public:
     void setOnRawFocusEvent(RawFocusCallback cb) { onRawFocus_ = std::move(cb); }
     using XkbMappingChangedCallback = std::function<void()>;
     void setOnXkbMappingChanged(XkbMappingChangedCallback cb) { onXkbMappingChanged_ = std::move(cb); }
+    using XWaylandWindowStateCallback = std::function<void(bool isXWayland, bool known)>;
+    void setOnXWaylandWindowState(XWaylandWindowStateCallback cb) { onXWaylandWindowState_ = std::move(cb); }
+    using X11ConnectionLostCallback = std::function<void()>;
+    void setOnX11ConnectionLost(X11ConnectionLostCallback cb) { onX11ConnectionLost_ = std::move(cb); }
 
     static bool detectPasswordDialog(const std::string& appClass, const std::string& appName, const std::string& caption);
 
@@ -140,6 +146,8 @@ private:
     FocusChangeCallback onFocusChanged_;
     RawFocusCallback onRawFocus_;
     XkbMappingChangedCallback onXkbMappingChanged_;
+    XWaylandWindowStateCallback onXWaylandWindowState_;
+    X11ConnectionLostCallback onX11ConnectionLost_;
     DesktopBackend activeBackend_ = DesktopBackend::None;
     bool scriptRegistered_ = false;
     std::atomic<bool> gnomeMonitorActive_{false};

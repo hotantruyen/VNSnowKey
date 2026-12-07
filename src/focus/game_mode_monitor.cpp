@@ -52,6 +52,11 @@ int safeXErrorHandler(void* /*dpy*/, void* /*err*/) {
     return 0;
 }
 
+int safeGameXIOErrorHandler(void* /*dpy*/) {
+    // Exit cleanly with code 0 when display server shuts down during session logout.
+    std::_Exit(0);
+}
+
 bool isCursorImageVisible(const XFixesCursorImageAbi* img) {
     if (!img || img->width == 0 || img->height == 0 || !img->pixels) {
         return false;
@@ -132,6 +137,7 @@ struct GameModeMonitor::X11Handle {
     int (*pXFixesQueryExtension)(void*, int*, int*) = nullptr;
     void (*pXFixesSelectCursorInput)(void*, unsigned long, unsigned long) = nullptr;
     XFixesCursorImageAbi* (*pXFixesGetCursorImage)(void*) = nullptr;
+    std::string connectedDisplay;
 };
 
 GameModeMonitor::GameModeMonitor() {
@@ -256,6 +262,27 @@ void GameModeMonitor::setDesktopCursorState(bool visible, bool hasSignal) {
 void GameModeMonitor::setCompositorIsGnome(bool isGnome) {
     std::lock_guard<std::mutex> lock(mutex_);
     isGnomeCompositor_ = isGnome;
+    if (isGnome) {
+        needsHiddenCursorConfirm_ = true;
+    }
+}
+
+void GameModeMonitor::setCompositorNeedsHiddenCursorConfirm(bool needsConfirm) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    needsHiddenCursorConfirm_ = needsConfirm;
+}
+
+void GameModeMonitor::setCompositorXWaylandActive(bool isXWayland, bool known) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    compositorXWaylandKnown_ = known;
+    compositorIsXWayland_ = isXWayland;
+    if (known && !isXWayland) {
+        snapshot_.hasX11WindowFocus = false;
+        snapshot_.x11CursorVisible = false;
+        x11HiddenSinceMs_ = 0;
+        notifyIfChangedLocked(lock);
+        signalWorkerWakeup();
+    }
 }
 
 void GameModeMonitor::notifyChatKeystroke(bool isExitKey) {
@@ -337,8 +364,14 @@ void GameModeMonitor::notifyIfChangedLocked(std::unique_lock<std::mutex>& lock) 
 }
 
 bool GameModeMonitor::ensureX11Connected(X11Handle& x11) {
-    if (x11.dpy) return true;
     std::string dispStr = xwayland_env::resolveLiveX11Display();
+    if (x11.dpy) {
+        if (!dispStr.empty() && dispStr != x11.connectedDisplay) {
+            disconnectX11(x11);
+        } else {
+            return true;
+        }
+    }
     if (dispStr.empty()) return false;
 
     if (!x11.libX11) {
@@ -379,8 +412,13 @@ bool GameModeMonitor::ensureX11Connected(X11Handle& x11) {
         return false;
     }
 
+    auto pXSetIOErrorHandler = reinterpret_cast<void* (*)(int (*)(void*))>(
+        ::dlsym(x11.libX11, "XSetIOErrorHandler"));
     if (x11.pXSetErrorHandler) {
         x11.pXSetErrorHandler(&safeXErrorHandler);
+    }
+    if (pXSetIOErrorHandler) {
+        pXSetIOErrorHandler(&safeGameXIOErrorHandler);
     }
 
     x11.dpy = x11.pXOpenDisplay(dispStr.c_str());
@@ -390,6 +428,7 @@ bool GameModeMonitor::ensureX11Connected(X11Handle& x11) {
         }
     }
     if (!x11.dpy) return false;
+    x11.connectedDisplay = dispStr;
 
     int evBase = 0, errBase = 0;
     if (!x11.pXFixesQueryExtension(x11.dpy, &evBase, &errBase)) {
@@ -415,6 +454,7 @@ void GameModeMonitor::disconnectX11(X11Handle& x11) {
     x11.dpy = nullptr;
     x11.root = 0;
     x11.hasFixes = false;
+    x11.connectedDisplay.clear();
     if (x11.libXfixes) {
         ::dlclose(x11.libXfixes);
         x11.libXfixes = nullptr;
@@ -509,7 +549,7 @@ bool GameModeMonitor::probeX11Snapshot(X11Handle& x11, bool& outHasFocus, bool& 
         notifiedDuringSession = sawCursorNotifyInSession_;
     }
 
-    outHasFocus = hasWmClass || notifiedDuringSession;
+    outHasFocus = hasWmClass || (!compositorXWaylandKnown_ && notifiedDuringSession);
     if (outHasFocus) {
         XFixesCursorImageAbi* img = x11.pXFixesGetCursorImage(x11.dpy);
         if (img) {
@@ -540,19 +580,25 @@ void GameModeMonitor::workerLoop() {
             continue;
         }
 
-        if (ensureX11Connected(x11)) {
+        bool skipX11Probe = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            skipX11Probe = (compositorXWaylandKnown_ && !compositorIsXWayland_);
+        }
+
+        if (!skipX11Probe && ensureX11Connected(x11)) {
             bool hasFocus = false;
             bool cursorVis = false;
             if (probeX11Snapshot(x11, hasFocus, cursorVis)) {
                 std::unique_lock<std::mutex> lock(mutex_);
-                if (snapshot_.gameModeActive) {
+                if (snapshot_.gameModeActive && !(compositorXWaylandKnown_ && !compositorIsXWayland_)) {
                     if (hasFocus && !cursorVis) {
                         int64_t nowMs = steadyNowMs();
                         if (x11HiddenSinceMs_ == 0) {
                             x11HiddenSinceMs_ = nowMs;
                         }
                         const bool sustainedHidden = (nowMs - x11HiddenSinceMs_ >= 300);
-                        if (!isGnomeCompositor_ || sustainedHidden) {
+                        if (!(isGnomeCompositor_ || needsHiddenCursorConfirm_) || sustainedHidden) {
                             x11EverSawHiddenCursor_ = true;
                         }
                         if (sustainedHidden) {
@@ -561,10 +607,10 @@ void GameModeMonitor::workerLoop() {
                     } else {
                         x11HiddenSinceMs_ = 0;
                     }
-                    // On GNOME Mutter XWayland without extension cursor signal, XFixesGetCursorImage
+                    // On GNOME/Hyprland/Sway XWayland without desktop cursor signal, XFixesGetCursorImage
                     // often keeps returning a visible arrow even under GLFW_CURSOR_DISABLED relative
                     // pointer lock. Never force chat=true while cursor has never hidden once.
-                    if (isGnomeCompositor_ && !snapshot_.hasDesktopCursorSignal &&
+                    if ((isGnomeCompositor_ || needsHiddenCursorConfirm_) && !snapshot_.hasDesktopCursorSignal &&
                         cursorVis && !x11EverSawHiddenCursor_) {
                         snapshot_.hasX11WindowFocus = false;
                         snapshot_.x11CursorVisible = false;
@@ -578,19 +624,26 @@ void GameModeMonitor::workerLoop() {
 
             pollfd pfds[2]{};
             int nfds = 0;
+            int wakeIdx = -1;
+            int xIdx = -1;
             if (wakeFd_ >= 0) {
+                wakeIdx = nfds;
                 pfds[nfds++] = {wakeFd_, POLLIN, 0};
             }
             int xfd = x11.pXConnectionNumber(x11.dpy);
             if (xfd >= 0) {
+                xIdx = nfds;
                 pfds[nfds++] = {xfd, POLLIN, 0};
             }
             if (nfds > 0) {
                 ::poll(pfds, static_cast<nfds_t>(nfds), 40);
-                if (wakeFd_ >= 0 && (pfds[0].revents & POLLIN)) {
+                if (wakeIdx >= 0 && (pfds[wakeIdx].revents & POLLIN)) {
                     uint64_t val = 0;
                     ssize_t n = ::read(wakeFd_, &val, sizeof(val));
                     (void)n;
+                }
+                if (xIdx >= 0 && (pfds[xIdx].revents & (POLLERR | POLLHUP))) {
+                    disconnectX11(x11);
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));

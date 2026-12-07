@@ -12,6 +12,7 @@
  */
 
 #include "input-method-unstable-v1-client-protocol.h"
+#include "input-method-unstable-v2-client-protocol.h"
 
 #include <cerrno>
 #include <csignal>
@@ -40,8 +41,18 @@ void handleSignal(int /*sig*/) {
 struct BridgeState {
     wl_display* display = nullptr;
     wl_registry* registry = nullptr;
+    wl_seat* seat = nullptr;
     zwp_input_method_v1* inputMethod = nullptr;
     zwp_input_method_context_v1* activeContext = nullptr;
+    zwp_input_method_manager_v2* inputMethodMgrV2 = nullptr;
+    zwp_input_method_v2* inputMethodV2 = nullptr;
+    bool v2Unavailable = false;
+    bool v2Active = false;
+    bool v2PendingActive = false;
+    bool v2PendingHasCtx = false;
+    bool v2PendingHasSelection = false;
+    bool v2PendingHasTextAfterCursor = false;
+    bool v2PendingIsUrlBar = false;
     sd_bus* bus = nullptr;
     bool lastSentValid = false;
     bool lastSentActive = false;
@@ -237,6 +248,92 @@ constexpr zwp_input_method_v1_listener kInputMethodListener = {
     onImDeactivate,
 };
 
+void onImV2Activate(void* data, zwp_input_method_v2* /*im*/) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st) return;
+    st->v2PendingActive = true;
+    st->v2PendingHasCtx = false;
+    st->v2PendingHasSelection = false;
+    st->v2PendingHasTextAfterCursor = false;
+    st->v2PendingIsUrlBar = false;
+}
+
+void onImV2Deactivate(void* data, zwp_input_method_v2* /*im*/) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st) return;
+    st->v2PendingActive = false;
+}
+
+void onImV2SurroundingText(
+    void* data,
+    zwp_input_method_v2* /*im*/,
+    const char* text,
+    uint32_t cursor,
+    uint32_t anchor) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st) return;
+    const size_t len = text ? std::strlen(text) : 0;
+    st->v2PendingHasCtx = true;
+    st->v2PendingHasSelection = (cursor != anchor);
+    st->v2PendingHasTextAfterCursor = (!st->v2PendingHasSelection && cursor < len);
+}
+
+void onImV2TextChangeCause(void* /*data*/, zwp_input_method_v2* /*im*/, uint32_t /*cause*/) {}
+
+void onImV2ContentType(void* data, zwp_input_method_v2* /*im*/, uint32_t /*hint*/, uint32_t purpose) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st) return;
+    // ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL == 6
+    st->v2PendingIsUrlBar = (purpose == 6u);
+}
+
+void onImV2Done(void* data, zwp_input_method_v2* /*im*/) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st || st->v2Unavailable) return;
+    st->v2Active = st->v2PendingActive;
+    if (!st->v2Active) {
+        st->hasCtx = false;
+        st->hasSelection = false;
+        st->hasTextAfterCursor = false;
+        st->isUrlBar = false;
+    } else {
+        st->hasCtx = st->v2PendingHasCtx;
+        st->hasSelection = st->v2PendingHasSelection;
+        st->hasTextAfterCursor = st->v2PendingHasTextAfterCursor;
+        st->isUrlBar = st->v2PendingIsUrlBar;
+    }
+    // surrounding_text resets to empty after done per input-method-unstable-v2 spec
+    st->v2PendingHasCtx = false;
+    st->v2PendingHasSelection = false;
+    st->v2PendingHasTextAfterCursor = false;
+
+    sendInputContextAsync(st);
+    sendDaemonStateAsync(st, st->v2Active, true);
+}
+
+void onImV2Unavailable(void* data, zwp_input_method_v2* /*im*/) {
+    auto* st = static_cast<BridgeState*>(data);
+    if (!st) return;
+    st->v2Unavailable = true;
+    st->v2Active = false;
+    st->v2PendingActive = false;
+    st->hasCtx = false;
+    st->hasSelection = false;
+    st->hasTextAfterCursor = false;
+    st->isUrlBar = false;
+    g_shouldQuit = 1;
+}
+
+constexpr zwp_input_method_v2_listener kInputMethodV2Listener = {
+    onImV2Activate,
+    onImV2Deactivate,
+    onImV2SurroundingText,
+    onImV2TextChangeCause,
+    onImV2ContentType,
+    onImV2Done,
+    onImV2Unavailable,
+};
+
 void onRegistryGlobal(
     void* data,
     wl_registry* registry,
@@ -253,6 +350,12 @@ void onRegistryGlobal(
         if (st->inputMethod) {
             zwp_input_method_v1_add_listener(st->inputMethod, &kInputMethodListener, st);
         }
+    } else if (std::strcmp(interface, zwp_input_method_manager_v2_interface.name) == 0 && !st->inputMethodMgrV2) {
+        st->inputMethodMgrV2 = static_cast<zwp_input_method_manager_v2*>(
+            wl_registry_bind(registry, name, &zwp_input_method_manager_v2_interface, 1));
+    } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && !st->seat) {
+        st->seat = static_cast<wl_seat*>(
+            wl_registry_bind(registry, name, &wl_seat_interface, 1));
     }
 }
 
@@ -275,7 +378,8 @@ int onDaemonNameOwnerChanged(sd_bus_message* m, void* userdata, sd_bus_error* /*
         if (newOwner && newOwner[0] != '\0') {
             // Daemon appeared or restarted: push current live state unconditionally.
             st->lastSentValid = false;
-            sendDaemonStateAsync(st, st->activeContext != nullptr, true);
+            const bool isActive = (st->inputMethodV2 != nullptr) ? st->v2Active : (st->activeContext != nullptr);
+            sendDaemonStateAsync(st, isActive, true);
         }
     }
     return 0;
@@ -315,6 +419,18 @@ void cleanupBridge(BridgeState& st) {
         zwp_input_method_v1_destroy(st.inputMethod);
         st.inputMethod = nullptr;
     }
+    if (st.inputMethodV2) {
+        zwp_input_method_v2_destroy(st.inputMethodV2);
+        st.inputMethodV2 = nullptr;
+    }
+    if (st.inputMethodMgrV2) {
+        zwp_input_method_manager_v2_destroy(st.inputMethodMgrV2);
+        st.inputMethodMgrV2 = nullptr;
+    }
+    if (st.seat) {
+        wl_seat_destroy(st.seat);
+        st.seat = nullptr;
+    }
     if (st.registry) {
         wl_registry_destroy(st.registry);
         st.registry = nullptr;
@@ -346,11 +462,27 @@ int main() {
     wl_registry_add_listener(st.registry, &kRegistryListener, &st);
     wl_display_roundtrip(st.display);
 
-    if (!st.inputMethod) {
+    if (!st.inputMethod && st.inputMethodMgrV2 && st.seat) {
+        st.inputMethodV2 = zwp_input_method_manager_v2_get_input_method(st.inputMethodMgrV2, st.seat);
+        if (st.inputMethodV2) {
+            zwp_input_method_v2_add_listener(st.inputMethodV2, &kInputMethodV2Listener, &st);
+            wl_display_roundtrip(st.display);
+        }
+    }
+
+    if (st.v2Unavailable) {
         std::fprintf(
             stderr,
-            "vnsnowkey-im: zwp_input_method_v1 is not available on this compositor socket "
-            "(enable VNSnowKey in KDE System Settings -> Keyboard -> Virtual Keyboard).\n");
+            "vnsnowkey-im: zwp_input_method_v2 unavailable (another input method owns the seat).\n");
+        cleanupBridge(st);
+        teardownWakePipe();
+        return 0;
+    }
+
+    if (!st.inputMethod && !st.inputMethodV2) {
+        std::fprintf(
+            stderr,
+            "vnsnowkey-im: neither zwp_input_method_v1 nor zwp_input_method_manager_v2 is available on this compositor socket.\n");
         cleanupBridge(st);
         teardownWakePipe();
         return 1;
@@ -367,7 +499,8 @@ int main() {
             "member='NameOwnerChanged',arg0='org.vnsnowkey.Daemon'",
             onDaemonNameOwnerChanged,
             &st);
-        sendDaemonStateAsync(&st, st.activeContext != nullptr, true);
+        const bool isActive = (st.inputMethodV2 != nullptr) ? st.v2Active : (st.activeContext != nullptr);
+        sendDaemonStateAsync(&st, isActive, true);
     }
 
     while (!g_shouldQuit) {

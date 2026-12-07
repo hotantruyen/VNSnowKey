@@ -75,8 +75,9 @@ public:
     // Session & live XKB keymap diagnostics/detection helpers
     static bool isWaylandSession();
     static std::string resolveX11Display();
+    static std::vector<int> listX11KeyboardDeviceIds(const std::string& disp);
     static std::optional<bool> queryX11CapsLockState();
-    static XkbLiveStatus probeX11KeymapStatus(std::string* missingDetails = nullptr);
+    static XkbLiveStatus probeX11KeymapStatus(std::string* missingDetails = nullptr, bool checkSlaveDevices = false);
     static bool detectActiveKeyboardLayout(
         std::string& outLayout,
         std::string& outVariant,

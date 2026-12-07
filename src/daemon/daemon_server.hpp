@@ -17,8 +17,10 @@
 #include <QDBusContext>
 #include <QDBusServiceWatcher>
 #include <QObject>
+#include <QProcess>
 #include <QString>
 #include <QTimer>
+#include <cstdint>
 #include <string>
 
 namespace vnsnowkey {
@@ -99,8 +101,12 @@ private:
     void showOsdNotification(const QString& text);
     void updateGameModeForFocus(const std::string& appClass, bool isPasswordDialog);
     bool queryKWinTextInputSupported() const;
-    void verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFailure);
+    void verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFailure, bool checkSlaveDevices = false);
     void runXkbWatchdogCheck(bool forceCheck);
+    void syncSessionEnvironmentFromSystemd();
+    void updateCompositorMonitorFlags();
+    void ensureWaylandImBridgeRunning();
+    void stopWaylandImBridge();
     QString computeViInactiveReason(const SysdStatusSnapshot* snap = nullptr) const;
 
     std::string configPath_;
@@ -131,6 +137,12 @@ private:
     QDBusServiceWatcher imBridgeWatcher_;
     QDBusServiceWatcher gnomePanelTrayWatcher_;
     QTimer xkbWatchdogTimer_;
+    QTimer xkbMappingDebounceTimer_;
+    QTimer xkbHotplugReapplyTimer_;
+    QTimer xkbHotplugSettleTimer_;
+    QProcess* imBridgeProcess_ = nullptr;
+    bool imBridgeUnavailable_ = false;
+    int64_t lastXkbSelfApplyMs_ = 0;
     std::string lastVerifiedX11Display_;
     std::string lastFocusRawApp_;
     std::string lastFocusEffectiveApp_;

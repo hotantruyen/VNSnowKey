@@ -6,19 +6,22 @@
 
 ## 1. Kiến trúc Tổng thể
 
-VNSnowKey được tách thành các tiến trình riêng biệt giao tiếp qua **Session D-Bus (`org.vnsnowkey.Daemon`)**:
+VNSnowKey được tách thành các tiến trình riêng biệt theo mô hình tách quyền (Privilege Separation), giao tiếp qua socket hệ thống **`/run/vnsnowkey/sysd.sock`** (`SO_PEERCRED`) và **Session D-Bus (`org.vnsnowkey.Daemon`)**:
 
-1. **`vnsnowkeyd` (Core Input Daemon)**:
-   - Chạy dưới quyền user thuộc nhóm `input` (systemd user unit `vnsnowkeyd.service`).
-   - **`EvdevCapture`** (`src/input/evdev_capture.cpp`): Quét `/dev/input/event*`, theo dõi cắm nóng thiết bị qua `inotify`, đợi toàn bộ phím vật lý nhả hết (`EVIOCGKEY`) rồi mới chiếm quyền độc quyền bàn phím bằng `ioctl(fd, EVIOCGRAB, 1)`. Đồng thời mở các thiết bị chuột ở chế độ không chiếm quyền (passive read) để bắt sự kiện click chuột (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`) phục vụ xử lý bộ đệm từ (và bảo vệ hậu-click khi tắt `reset_on_mouse_click`).
-   - **`BambooEngine` & `SessionProcessor`** (`src/engine/`): Xử lý âm tiết tiếng Việt theo đúng thuật toán và bảng luật của **BambooEngine (`bamboo-core`)**, tính toán chênh lệch (`KeyActionDiff`: số lần `Backspace` + chuỗi ký tự mới cần phát).
-   - **`UinputEmitter` & `XkbOverlay`** (`src/output/`): Phát tổ hợp `Backspace` + ký tự tiếng Việt ra bàn phím ảo `VNSnowKey Virtual Keyboard` (`/dev/uinput`) trong cùng một chuỗi sự kiện nguyên tử (`SYN_REPORT`).
-   - **`FocusTracker` & `GameModeMonitor`** (`src/focus/`): Theo dõi cửa sổ đang focus trên KDE Plasma (KWin Script `packaging/kwin-script/vnsnowkey-focus.js`), GNOME Shell (extension `vnsnowkey-focus@vnsnowkey.org`), Hyprland, Sway và X11; kết hợp giám sát con trỏ / trạng thái text-input cho **Game Mode** (ví dụ Minecraft).
-2. **`vnsnowkey-gui` (Qt6 Settings & System Tray)**:
+1. **`vnsnowkey-sysd` (Privileged Input & Engine System Daemon — `vnsnowkey.service`)**:
+   - Chạy bằng tài khoản hệ thống cô lập **`vnsnowkey`** (`SupplementaryGroups=input`, không truy cập `/home`, không mạng `PrivateNetwork=yes`, `PR_SET_DUMPABLE=0`, `DevicePolicy=closed` chỉ mở `char-input` và `/dev/uinput`, `CAP_SYS_PTRACE` chỉ để xác thực `/proc/<pid>/exe` kèm `SystemCallFilter=~@debug`).
+   - Xác thực kết nối duy nhất từ `/usr/bin/vnsnowkeyd` qua `SO_PEERCRED` + ghế đồ họa vật lý `systemd-logind` (`seat0`). Tuyệt đối không gửi luồng phím thô ra ngoài user session.
+   - **`EvdevCapture`** (`src/input/evdev_capture.cpp`): Quét `/dev/input/event*`, theo dõi cắm nóng qua `inotify`, đợi phím vật lý nhả hết (`EVIOCGKEY`) rồi chiếm quyền độc quyền bàn phím bằng `EVIOCGRAB`; nhận biết thiết bị `EV_REP` (`EVIOCGREP`) để đồng bộ giữ phím mũi tên/xoá; mở thụ động chuột (`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`) phục vụ ranh giới từ hậu-click.
+   - **`BambooEngine` & `SessionProcessor`** (`src/engine/`): Xử lý âm tiết tiếng Việt theo **BambooEngine (`bamboo-core`)**, hỗ trợ sửa dấu giữa từ (`moveRightBeforeBackspaces`, `moveLeftAfterEmit`) và giữ nguyên chữ gốc khi Backspace sau phím hủy dấu (`wwayland` + Backspace → `waylan`).
+   - **`UinputEmitter` & `XkbOverlay`** (`src/output/`): Phát tổ hợp `Backspace` + ký tự tiếng Việt ra bàn phím ảo `VNSnowKey Virtual Keyboard` (`/dev/uinput`) trong cùng lô sự kiện nguyên tử (`SYN_REPORT`).
+2. **`vnsnowkeyd` (Session Coordinator Daemon — `vnsnowkeyd.service`)**:
+   - Chạy trong phiên người dùng thường (không thuộc nhóm `input`), kết nối `SysdClient` tới `vnsnowkey-sysd` và phục vụ D-Bus `org.vnsnowkey.Daemon`.
+   - **`FocusTracker` & `GameModeMonitor`** (`src/focus/`): Theo dõi cửa sổ đang focus trên KDE Plasma (`vnsnowkey-focus.js`), GNOME Shell (`vnsnowkey-focus@vnsnowkey.org`), Hyprland, Sway và X11; hợp nhất tín hiệu `DesktopCursor`, `XWaylandCursor`, `WaylandInputMethod` (`vnsnowkey-im`) và `KWinTextInput` cho **Game Mode**.
+3. **`vnsnowkey-gui` (Qt6 Settings & System Tray — `vnsnowkey-gui.service`)**:
    - Hiển thị biểu tượng chữ **`V`** / **`E`** trên khay hệ thống qua `KStatusNotifierItem` (KDE) hoặc `QSystemTrayIcon` (GNOME AppIndicator / các desktop khác).
-   - Cung cấp cửa sổ cài đặt Qt6 gồm **6 trang** (`Chung & Kiểu gõ`, `Phím tắt`, `Ứng dụng`, `Macro & Mã chữ`, `Nâng cao`, `Chẩn đoán`), áp dụng thay đổi tức thời (**Hot-Reload**) qua D-Bus mà không cần khởi động lại daemon.
-3. **`vnsnowkey` (CLI Controller)** & **`vnsnowkey-im` (Wayland Virtual Keyboard Signal Bridge)**:
-   - `vnsnowkey ctl ...` điều khiển daemon hoặc chẩn đoán hệ thống (`doctor`); `vnsnowkey-im` hỗ trợ cầu nối tín hiệu bàn phím ảo Wayland (`zwp_input_method_v1`) khi cần.
+   - Cung cấp cửa sổ cài đặt Qt6 gồm **7 trang** (`Chung & Kiểu gõ`, `Phím tắt`, `Ứng dụng`, `Macro & Mã chữ`, `Nâng cao`, `Chẩn đoán` có màu phân cấp OK/Chú ý/Lỗi, `Giới thiệu`), áp dụng thay đổi tức thời (**Hot-Reload**) qua D-Bus.
+4. **`vnsnowkey` (CLI Controller)** & **`vnsnowkey-im` (Wayland Virtual Keyboard Signal Bridge)**:
+   - `vnsnowkey ctl ...` điều khiển daemon hoặc chạy chẩn đoán có màu (`doctor`); `vnsnowkey-im` nối cầu tín hiệu bàn phím ảo Wayland (`zwp_input_method_v1`) phục vụ phát hiện ô nhập liệu trên KDE Plasma Wayland.
 
 ```
 ┌───────────────────────────┐       inotify + EVIOCGKEY + EVIOCGRAB
@@ -100,9 +103,9 @@ Thay vì nhúng runtime Go (`cgo` với garbage collector có thể gây pause v
 
 ## 5. Mô hình Bảo mật (Security & Privacy Model)
 
-Việc đọc `/dev/input/event*` và ghi `/dev/uinput` yêu cầu quyền truy cập thiết bị đầu vào (tương đương khả năng đọc phím vật lý). Để giảm thiểu tối đa bề mặt tấn công:
-1. **Không chạy dưới quyền `root`**: `vnsnowkeyd` chạy như một **systemd user service** của người dùng hiện tại, sử dụng quyền nhóm `input` và thẻ `uaccess` của `systemd-logind` (`packaging/70-vnsnowkey-uinput.rules`).
-2. **Không kết nối mạng**: Toàn bộ mã nguồn không sử dụng bất kỳ socket mạng (`AF_INET`, `AF_INET6`) nào.
-3. **Tuyệt đối không ghi nội dung phím ra đĩa**:
-   - Tính năng thống kê gõ (mặc định tắt) chỉ tăng bộ đếm số nguyên trong bộ nhớ RAM (`wordsTyped_`, `keysTyped_`).
+Việc đọc `/dev/input/event*` và ghi `/dev/uinput` yêu cầu quyền truy cập thiết bị đầu vào (tương đương khả năng đọc phím vật lý). Từ bản `v3.0.0`, VNSnowKey áp dụng kiến trúc **Tách quyền phần cứng (Privilege Separation)**:
+1. **Tách khỏi tài khoản người dùng**: User desktop bình thường **không còn nằm trong nhóm `input`** và [70-vnsnowkey-uinput.rules](file:///home/hotantruyen/SnowProjects/SnowKey/packaging/70-vnsnowkey-uinput.rules) **không gắn thẻ `uaccess`** (các script cài/gỡ còn chủ động dọn sạch ACL cũ bằng `setfacl -b`), giúp ứng dụng user thường không thể mở đọc lén `/dev/input/event*`.
+2. **Dịch vụ hệ thống cô lập (`vnsnowkey-sysd`)**: Chạy dưới tài khoản hệ thống riêng `vnsnowkey` (chỉ có nhóm phụ `input`), tắt ptrace/dump (`PR_SET_DUMPABLE=0`), khóa `ProtectHome=yes`, `PrivateNetwork=yes`, `NoNewPrivileges=yes`, `MemoryDenyWriteExecute=yes`, `DevicePolicy=closed`, `SystemCallFilter=~@debug`, và chỉ chấp nhận kết nối từ đúng `/usr/bin/vnsnowkeyd` trên ghế đồ họa vật lý qua `SO_PEERCRED` + `systemd-logind`.
+3. **Không truyền phím thô qua IPC/D-Bus & không kết nối mạng**: Toàn bộ mã nguồn không dùng socket mạng (`AF_INET`/`AF_INET6`) và không truyền luồng phím gõ hay ghi nội dung phím ra đĩa:
+   - Thống kê gõ (mặc định tắt) chỉ tăng bộ đếm số nguyên trong RAM (`wordsTyped_`, `keysTyped_`).
    - Chế độ debug (mặc định tắt) tự động che (`[REDACTED_KEY]`) mọi mã phím chữ và số, chỉ ghi trạng thái chuyển đổi hệ thống.

@@ -173,9 +173,26 @@ bool extractSwayFocusedFromTree(const QJsonObject& node, std::string& appClass, 
 }
 
 std::atomic<bool> g_x11FocusErr{false};
+std::mutex g_x11IoExitMutex;
+std::function<void()> g_x11IoExitHandler;
+
 int safeFocusXErrorHandler(void* /*dpy*/, void* /*err*/) {
     g_x11FocusErr.store(true, std::memory_order_relaxed);
     return 0;
+}
+
+int safeFocusXIOErrorHandler(void* /*dpy*/) {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(g_x11IoExitMutex);
+        cb = g_x11IoExitHandler;
+    }
+    if (cb) {
+        cb();
+    }
+    // Exit cleanly with code 0 when display server shuts down so systemd Restart=on-failure
+    // does not restart vnsnowkeyd into the gap between logout and next login.
+    std::_Exit(0);
 }
 
 } // namespace
@@ -257,7 +274,9 @@ bool parseHyprlandActiveWindowJson(
     const std::string& jsonStr,
     std::string& outAppClass,
     std::string& outCaption,
-    std::string& outWindowId) {
+    std::string& outWindowId,
+    bool* outIsXWayland,
+    unsigned long* outPid) {
     QJsonParseError err{};
     QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(jsonStr), &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
@@ -271,6 +290,13 @@ bool parseHyprlandActiveWindowJson(
     outAppClass = cls.toStdString();
     outCaption = obj.value(QStringLiteral("title")).toString().toStdString();
     outWindowId = obj.value(QStringLiteral("address")).toString().toStdString();
+    if (outIsXWayland) {
+        *outIsXWayland = obj.value(QStringLiteral("xwayland")).toBool(false);
+    }
+    if (outPid) {
+        qint64 pidVal = obj.value(QStringLiteral("pid")).toInteger(0);
+        *outPid = pidVal > 0 ? static_cast<unsigned long>(pidVal) : 0ul;
+    }
     return !outAppClass.empty() || !outCaption.empty();
 }
 
@@ -375,6 +401,10 @@ void FocusTracker::stopDesktopFocusMonitor() {
     if (workerThread_.joinable()) {
         workerThread_.join();
     }
+    {
+        std::lock_guard<std::mutex> lk(g_x11IoExitMutex);
+        g_x11IoExitHandler = nullptr;
+    }
     if (wakeFd_ >= 0) {
         ::close(wakeFd_);
         wakeFd_ = -1;
@@ -452,10 +482,56 @@ void FocusTracker::runHyprlandLoop() {
         return "/tmp/hypr/" + sig + "/" + name;
     };
 
-    // Query initial active window once
-    int qfd = connectUnixSocket(resolveSock(".socket.sock"));
-    if (qfd >= 0) {
+    auto containsCi = [](const std::string& hay, const std::string& needle) -> bool {
+        if (needle.empty() || hay.size() < needle.size()) return false;
+        for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < needle.size(); ++j) {
+                char a = hay[i + j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (a != needle[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+
+    auto looksLikeMinecraftProc = [&](unsigned long pidVal) -> bool {
+        if (pidVal == 0) return false;
+        std::ifstream cmdFile("/proc/" + std::to_string(pidVal) + "/cmdline", std::ios::binary);
+        if (!cmdFile.is_open()) return false;
+        std::string raw((std::istreambuf_iterator<char>(cmdFile)), std::istreambuf_iterator<char>());
+        if (raw.empty()) return false;
+        for (char& ch : raw) {
+            if (ch == '\0') ch = ' ';
+        }
+        return containsCi(raw, "net.minecraft") ||
+               containsCi(raw, "net.fabricmc") ||
+               containsCi(raw, "net.neoforged") ||
+               containsCi(raw, "com.mojang") ||
+               (containsCi(raw, "lwjgl") && containsCi(raw, "gamedir"));
+    };
+
+    auto isGenericHyprRuntime = [&](const std::string& cls) -> bool {
+        if (cls.empty()) return true;
+        return containsCi(cls, "java") ||
+               containsCi(cls, "glfw") ||
+               containsCi(cls, "lwjgl") ||
+               containsCi(cls, "sdl") ||
+               containsCi(cls, "prismlauncher") ||
+               containsCi(cls, "modrinth") ||
+               containsCi(cls, "openjdk") ||
+               containsCi(cls, "mojang");
+    };
+
+    auto queryActiveWindow = [&]() -> bool {
+        int qfd = connectUnixSocket(resolveSock(".socket.sock"));
+        if (qfd < 0) return false;
         const char* cmd = "j/activewindow";
+        bool ok = false;
         if (writeAll(qfd, cmd, std::strlen(cmd))) {
             std::string resp;
             char buf[2048];
@@ -464,12 +540,26 @@ void FocusTracker::runHyprlandLoop() {
                 resp.append(buf, static_cast<size_t>(n));
             }
             std::string cls, cap, wid;
-            if (parseHyprlandActiveWindowJson(resp, cls, cap, wid)) {
-                emitRawFocus(cls, cls, cap, wid);
+            bool isXWayland = false;
+            unsigned long pid = 0;
+            if (parseHyprlandActiveWindowJson(resp, cls, cap, wid, &isXWayland, &pid)) {
+                if (onXWaylandWindowState_) {
+                    onXWaylandWindowState_(isXWayland, true);
+                }
+                std::string appName = cls;
+                if (isGenericHyprRuntime(cls) && looksLikeMinecraftProc(pid)) {
+                    appName = "minecraft";
+                }
+                emitRawFocus(cls, appName, cap, wid);
+                ok = true;
             }
         }
         ::close(qfd);
-    }
+        return ok;
+    };
+
+    // Query initial active window once
+    queryActiveWindow();
 
     int fd = connectUnixSocket(resolveSock(".socket2.sock"));
     if (fd < 0) return;
@@ -505,7 +595,9 @@ void FocusTracker::runHyprlandLoop() {
                 } else {
                     std::string cls, cap;
                     if (parseHyprlandActiveWindowLine(line, cls, cap)) {
-                        emitRawFocus(cls, cls, cap, lastAddr);
+                        if (!queryActiveWindow()) {
+                            emitRawFocus(cls, cls, cap, lastAddr);
+                        }
                     }
                 }
             }
@@ -664,6 +756,12 @@ void FocusTracker::runX11Loop() {
     auto pXNextEvent = reinterpret_cast<int (*)(void*, void*)>(::dlsym(libX11, "XNextEvent"));
     auto pXFlush = reinterpret_cast<int (*)(void*)>(::dlsym(libX11, "XFlush"));
     auto pXSetErrorHandler = reinterpret_cast<int (*(*)(int (*)(void*, void*)))(void*, void*)>(::dlsym(libX11, "XSetErrorHandler"));
+    auto pXSetIOErrorHandler = reinterpret_cast<int (*(*)(int (*)(void*)))(void*)>(::dlsym(libX11, "XSetIOErrorHandler"));
+    // libX11 enables XKB inside XOpenDisplay, and the X server stops sending core MappingNotify to
+    // XKB-aware clients. Keymap changes (GNOME Shell restart, gsd-keyboard, setxkbmap, keyboard
+    // hotplug) are only reported as XKB events, and only after XkbSelectEvents.
+    auto pXkbQueryExtension = reinterpret_cast<int (*)(void*, int*, int*, int*, int*, int*)>(::dlsym(libX11, "XkbQueryExtension"));
+    auto pXkbSelectEvents = reinterpret_cast<int (*)(void*, unsigned int, unsigned long, unsigned long)>(::dlsym(libX11, "XkbSelectEvents"));
 
     if (!pXOpenDisplay || !pXCloseDisplay || !pXDefaultRootWindow || !pXConnectionNumber ||
         !pXInternAtom || !pXGetWindowProperty || !pXSelectInput || !pXFree ||
@@ -674,6 +772,13 @@ void FocusTracker::runX11Loop() {
 
     if (pXSetErrorHandler) {
         pXSetErrorHandler(safeFocusXErrorHandler);
+    }
+    if (pXSetIOErrorHandler) {
+        {
+            std::lock_guard<std::mutex> lk(g_x11IoExitMutex);
+            g_x11IoExitHandler = (activeBackend_ == DesktopBackend::X11) ? onX11ConnectionLost_ : nullptr;
+        }
+        pXSetIOErrorHandler(safeFocusXIOErrorHandler);
     }
 
     int retryTick = 0;
@@ -709,6 +814,17 @@ void FocusTracker::runX11Loop() {
 
         // PropertyChangeMask = (1L << 22)
         pXSelectInput(dpy, root, (1L << 22));
+        int xkbEventBase = -1;
+        if (pXkbQueryExtension && pXkbSelectEvents) {
+            int opcode = 0, eventBase = 0, errorBase = 0, major = 1, minor = 0;
+            if (pXkbQueryExtension(dpy, &opcode, &eventBase, &errorBase, &major, &minor)) {
+                // XkbNewKeyboardNotifyMask | XkbMapNotifyMask on XkbUseCoreKbd
+                constexpr unsigned long kXkbKeymapEvents = (1UL << 0) | (1UL << 1);
+                if (pXkbSelectEvents(dpy, 0x0100, kXkbKeymapEvents, kXkbKeymapEvents)) {
+                    xkbEventBase = eventBase;
+                }
+            }
+        }
         pXFlush(dpy);
 
         unsigned long lastWin = 0;
@@ -842,10 +958,11 @@ void FocusTracker::runX11Loop() {
 
         queryAndEmitActive();
 
-        const int pollTimeoutMs = (activeBackend_ == DesktopBackend::GnomeShell) ? 250 : -1;
+        const int pollTimeoutMs = (activeBackend_ == DesktopBackend::GnomeShell) ? 250 : 2000;
         int xfd = pXConnectionNumber(dpy);
         struct XEventStub { int type; char pad[192]; } ev{};
         bool wakeTriggered = false;
+        bool xConnectionBroken = false;
         int idlePolls = 0;
         while (running_.load()) {
             struct pollfd fds[2]{};
@@ -863,6 +980,7 @@ void FocusTracker::runX11Loop() {
                 break;
             }
             if (fds[0].revents & (POLLERR | POLLHUP)) {
+                xConnectionBroken = true;
                 break;
             }
             if (rc == 0) {
@@ -874,7 +992,13 @@ void FocusTracker::runX11Loop() {
                         break;
                     }
                 }
-                queryAndEmitActive();
+                const std::string liveDisp = discoverActiveX11Display();
+                if (!liveDisp.empty() && liveDisp != dispName) {
+                    break;
+                }
+                if (activeBackend_ == DesktopBackend::GnomeShell) {
+                    queryAndEmitActive();
+                }
                 continue;
             }
             bool sawMappingNotify = false;
@@ -882,7 +1006,7 @@ void FocusTracker::runX11Loop() {
                 pXNextEvent(dpy, &ev);
                 if (ev.type == 28 /*PropertyNotify*/) {
                     queryAndEmitActive();
-                } else if (ev.type == 34 /*MappingNotify*/) {
+                } else if (ev.type == 34 /*MappingNotify*/ || (xkbEventBase >= 0 && ev.type == xkbEventBase)) {
                     sawMappingNotify = true;
                 }
             }
@@ -892,6 +1016,14 @@ void FocusTracker::runX11Loop() {
         }
 
         pXCloseDisplay(dpy);
+        if (xConnectionBroken && activeBackend_ == DesktopBackend::X11 && running_.load()) {
+            // X server shut down (e.g. session logout): exit cleanly so systemd Restart=on-failure
+            // does not respawn vnsnowkeyd with a stale DISPLAY in the gap before next login.
+            if (onX11ConnectionLost_) {
+                onX11ConnectionLost_();
+            }
+            break;
+        }
         if (wakeTriggered || !running_.load()) {
             break;
         }

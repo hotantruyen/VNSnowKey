@@ -123,7 +123,28 @@ inline std::string discoverX11SocketDisplay(const std::string& x11SocketDir = "/
     return {};
 }
 
-inline std::string resolveLiveX11Display() {
+inline bool isX11DisplaySocketLive(const std::string& disp, const std::string& x11SocketDir = "/tmp/.X11-unix") {
+    if (disp.empty()) return false;
+    if (disp[0] != ':') {
+        // Remote/TCP display (host:N): cannot validate via local UNIX socket
+        return true;
+    }
+    size_t i = 1;
+    if (i >= disp.size() || disp[i] < '0' || disp[i] > '9') {
+        return false;
+    }
+    std::string numStr;
+    while (i < disp.size() && disp[i] >= '0' && disp[i] <= '9') {
+        numStr.push_back(disp[i++]);
+    }
+    if (i < disp.size() && disp[i] != '.') {
+        return false;
+    }
+    std::string sock = x11SocketDir + "/X" + numStr;
+    return ::access(sock.c_str(), F_OK) == 0;
+}
+
+inline std::string resolveLiveX11Display(const std::string& x11SocketDir = "/tmp/.X11-unix") {
     if (isIsolatedTestEnv()) {
         const char* disp = std::getenv("DISPLAY");
         return (disp && disp[0] != '\0') ? std::string(disp) : std::string();
@@ -132,15 +153,23 @@ inline std::string resolveLiveX11Display() {
     // Refresh XAUTHORITY if systemd --user started vnsnowkeyd before Mutter spawned on-demand XWayland.
     const bool hasAuth = ensureXAuthorityEnv();
 
-    if (const char* disp = std::getenv("DISPLAY"); disp && disp[0] != '\0') {
-        return std::string(disp);
+    const char* envDisp = std::getenv("DISPLAY");
+    const bool hasEnvDisp = (envDisp && envDisp[0] != '\0');
+    if (hasEnvDisp && isX11DisplaySocketLive(envDisp, x11SocketDir)) {
+        return std::string(envDisp);
     }
 
-    if (discoverWaylandSocketPath().empty() || !hasAuth) {
+    const bool hasWayland = !discoverWaylandSocketPath().empty();
+    if (hasWayland && !hasAuth && !hasEnvDisp) {
         return {};
     }
 
-    return discoverX11SocketDisplay();
+    std::string discovered = discoverX11SocketDisplay(x11SocketDir);
+    if (!discovered.empty()) {
+        ::setenv("DISPLAY", discovered.c_str(), 1);
+        ensureXAuthorityEnv(true);
+    }
+    return discovered;
 }
 
 } // namespace vnsnowkey::xwayland_env

@@ -20,6 +20,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <QVariantMap>
+#include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
@@ -33,6 +34,12 @@
 namespace vnsnowkey {
 
 namespace {
+
+int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 DaemonServer* g_activeDaemonInstance = nullptr;
 
@@ -121,6 +128,30 @@ DaemonServer::DaemonServer(const std::string& configPath, bool noGrab, QObject* 
     sysdClient_.setOnLanguageToggled(invokeToggle);
 
     connect(&xkbWatchdogTimer_, &QTimer::timeout, this, &DaemonServer::onXkbWatchdogTimer);
+    xkbMappingDebounceTimer_.setSingleShot(true);
+    xkbMappingDebounceTimer_.setInterval(300);
+    connect(&xkbMappingDebounceTimer_, &QTimer::timeout, this, [this]() {
+        if ((steadyNowMs() - lastXkbSelfApplyMs_) < 700) {
+            return;
+        }
+        runXkbWatchdogCheck(true);
+    });
+
+    auto applyHotplugOverlay = [this]() {
+        if (xwayland_env::isIsolatedTestEnv() || XkbOverlay::isWaylandSession()) {
+            return;
+        }
+        syncSessionEnvironmentFromSystemd();
+        lastXkbSelfApplyMs_ = steadyNowMs();
+        XkbOverlay::applyX11XkbOverlay();
+        verifyAndEnsureXkbOverlay(false, false, true);
+    };
+    xkbHotplugReapplyTimer_.setSingleShot(true);
+    xkbHotplugReapplyTimer_.setInterval(350);
+    connect(&xkbHotplugReapplyTimer_, &QTimer::timeout, this, applyHotplugOverlay);
+    xkbHotplugSettleTimer_.setSingleShot(true);
+    xkbHotplugSettleTimer_.setInterval(1600);
+    connect(&xkbHotplugSettleTimer_, &QTimer::timeout, this, applyHotplugOverlay);
 
     auto invokePanic = [this]() {
         QMetaObject::invokeMethod(this, [this]() {
@@ -163,6 +194,14 @@ DaemonServer::DaemonServer(const std::string& configPath, bool noGrab, QObject* 
 
     focusTracker_.setOnXkbMappingChanged([this]() {
         QMetaObject::invokeMethod(this, "onXkbMappingChanged", Qt::QueuedConnection);
+    });
+
+    focusTracker_.setOnXWaylandWindowState([this](bool isXWayland, bool known) {
+        gameModeMonitor_.setCompositorXWaylandActive(isXWayland, known);
+    });
+
+    focusTracker_.setOnX11ConnectionLost([this]() {
+        QMetaObject::invokeMethod(this, [this]() { Quit(); }, Qt::QueuedConnection);
     });
 
     focusTracker_.setOnRawFocusEvent([this](
@@ -324,8 +363,9 @@ bool DaemonServer::start(std::string* errorMsg) {
     }
 
     // 4. Start Multi-Desktop Window Focus Tracker (KDE KWin, Hyprland, Sway, GNOME Shell, X11)
+    syncSessionEnvironmentFromSystemd();
     focusTracker_.startDesktopFocusMonitor();
-    gameModeMonitor_.setCompositorIsGnome(focusTracker_.activeBackend() == DesktopBackend::GnomeShell);
+    updateCompositorMonitorFlags();
     if (!isTest) {
         bus.connect(
             QStringLiteral("org.kde.KWin"),
@@ -335,6 +375,7 @@ bool DaemonServer::start(std::string* errorMsg) {
             this,
             SLOT(onKWinTextInputChanged()));
         gameModeMonitor_.start();
+        ensureWaylandImBridgeRunning();
     }
 
     // 5. Verify and apply XKB overlay AFTER virtual keyboard creation & desktop backend detection.
@@ -351,8 +392,8 @@ bool DaemonServer::start(std::string* errorMsg) {
                 capture_.setExternalCapsLockHint(hint);
             }
             // Guard against late desktop startup daemons (gsd-keyboard / kded) overwriting X11 keymap right after login.
-            QTimer::singleShot(1500, this, [this]() { verifyAndEnsureXkbOverlay(true, false); });
-            QTimer::singleShot(4500, this, [this]() { verifyAndEnsureXkbOverlay(true, true); });
+            QTimer::singleShot(1500, this, [this]() { verifyAndEnsureXkbOverlay(true, false, true); });
+            QTimer::singleShot(4500, this, [this]() { verifyAndEnsureXkbOverlay(true, true, true); });
         }
         if (focusTracker_.activeBackend() == DesktopBackend::KWin && !focusTracker_.isKWinScriptLoaded()) {
             // On early login startup (e.g. Fedora KDE), vnsnowkeyd may start slightly before kwin_wayland exposes /Scripting.
@@ -403,6 +444,10 @@ bool DaemonServer::start(std::string* errorMsg) {
 void DaemonServer::stop() {
     sysdReconnectTimer_.stop();
     xkbWatchdogTimer_.stop();
+    xkbMappingDebounceTimer_.stop();
+    xkbHotplugReapplyTimer_.stop();
+    xkbHotplugSettleTimer_.stop();
+    stopWaylandImBridge();
     if (sysSleepConnected_) {
         QDBusConnection::systemBus().disconnect(
             QStringLiteral("org.freedesktop.login1"),
@@ -474,6 +519,13 @@ bool DaemonServer::tryConnectAndConfigureSysd() {
     sysdReconnectTimer_.stop();
     pushStateToIoAfterReconnect();
     emitStateChangedSignal();
+    if (!xwayland_env::isIsolatedTestEnv() && !XkbOverlay::isWaylandSession()) {
+        QTimer::singleShot(300, this, [this]() {
+            lastXkbSelfApplyMs_ = steadyNowMs();
+            XkbOverlay::applyX11XkbOverlay();
+            verifyAndEnsureXkbOverlay(false, false, true);
+        });
+    }
     return true;
 }
 
@@ -711,14 +763,18 @@ bool DaemonServer::SetOutputCharset(const QString& charsetName) {
 }
 
 bool DaemonServer::ReapplyXkbOverlay() {
+    if (!xwayland_env::isIsolatedTestEnv()) {
+        syncSessionEnvironmentFromSystemd();
+    }
     std::string err;
     if (!emitter_.xkbOverlay().installOverlayFiles("", &err)) {
         return false;
     }
     waylandCompositorReloaded_ = true;
     overlayUpdatedOnStart_ = false;
+    lastXkbSelfApplyMs_ = steadyNowMs();
     XkbOverlay::reloadCompositorXkb(backendToXkbHint(focusTracker_.activeBackend()));
-    verifyAndEnsureXkbOverlay(false, true);
+    verifyAndEnsureXkbOverlay(false, true, true);
     return xkbOverlayVerified_;
 }
 
@@ -734,14 +790,19 @@ void DaemonServer::onKeyboardHotplug() {
         } else {
             capture_.setExternalCapsLockHint(hint);
         }
+        // Unconditionally re-apply unified XKB overlay across Core + all newly attached X11 slave keyboards
+        // after USB hub/receiver hotplug so Mutter never sees mismatched device keymaps on Super+<key>.
+        xkbHotplugReapplyTimer_.start();
+        xkbHotplugSettleTimer_.start();
+        return;
     }
-    // Re-check after Xorg / XWayland / compositor settles on newly plugged keyboard (~250ms)
+    // Wayland: re-check after compositor settles on newly plugged keyboard (~250ms)
     QTimer::singleShot(250, this, [this]() { runXkbWatchdogCheck(true); });
 }
 
 void DaemonServer::onXkbMappingChanged() {
     if (!xwayland_env::isIsolatedTestEnv()) {
-        runXkbWatchdogCheck(true);
+        xkbMappingDebounceTimer_.start();
     }
 }
 
@@ -772,14 +833,156 @@ void DaemonServer::onPrepareForSleep(bool goingToSleep) {
     QTimer::singleShot(1800, this, [this]() { runXkbWatchdogCheck(true); });
 }
 
+void DaemonServer::updateCompositorMonitorFlags() {
+    const DesktopBackend be = focusTracker_.activeBackend();
+    gameModeMonitor_.setCompositorIsGnome(be == DesktopBackend::GnomeShell);
+    gameModeMonitor_.setCompositorNeedsHiddenCursorConfirm(
+        be == DesktopBackend::GnomeShell ||
+        be == DesktopBackend::Hyprland ||
+        be == DesktopBackend::Sway);
+    if (be != DesktopBackend::Hyprland) {
+        gameModeMonitor_.setCompositorXWaylandActive(false, false);
+    }
+}
+
+void DaemonServer::ensureWaylandImBridgeRunning() {
+    if (xwayland_env::isIsolatedTestEnv() || imBridgeUnavailable_) {
+        return;
+    }
+    const DesktopBackend be = focusTracker_.activeBackend();
+    if (be != DesktopBackend::Hyprland && be != DesktopBackend::Sway) {
+        return;
+    }
+    if (gameModeMonitor_.isWaylandImBridgeAlive()) {
+        return;
+    }
+    if (imBridgeProcess_ && imBridgeProcess_->state() != QProcess::NotRunning) {
+        return;
+    }
+
+    QString binPath;
+    const QString appDirBin = QCoreApplication::applicationDirPath() + QStringLiteral("/vnsnowkey-im");
+    if (std::filesystem::exists(appDirBin.toStdString())) {
+        binPath = appDirBin;
+    } else if (std::filesystem::exists("/usr/bin/vnsnowkey-im")) {
+        binPath = QStringLiteral("/usr/bin/vnsnowkey-im");
+    } else if (std::filesystem::exists("/usr/local/bin/vnsnowkey-im")) {
+        binPath = QStringLiteral("/usr/local/bin/vnsnowkey-im");
+    }
+    if (binPath.isEmpty()) {
+        return;
+    }
+
+    if (!imBridgeProcess_) {
+        imBridgeProcess_ = new QProcess(this);
+        connect(imBridgeProcess_, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [this](int exitCode, QProcess::ExitStatus) {
+                    if (exitCode == 0) {
+                        // Another IM owns zwp_input_method_manager_v2 on this seat; do not respawn.
+                        imBridgeUnavailable_ = true;
+                    }
+                });
+    }
+    imBridgeProcess_->start(binPath, QStringList{});
+}
+
+void DaemonServer::stopWaylandImBridge() {
+    if (!imBridgeProcess_) {
+        return;
+    }
+    if (imBridgeProcess_->state() != QProcess::NotRunning) {
+        imBridgeProcess_->terminate();
+        if (!imBridgeProcess_->waitForFinished(400)) {
+            imBridgeProcess_->kill();
+            imBridgeProcess_->waitForFinished(200);
+        }
+    }
+}
+
+void DaemonServer::syncSessionEnvironmentFromSystemd() {
+    if (xwayland_env::isIsolatedTestEnv()) {
+        return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.systemd1"),
+        QStringLiteral("/org/freedesktop/systemd1"),
+        QStringLiteral("org.freedesktop.DBus.Properties"),
+        QStringLiteral("Get"));
+    msg << QStringLiteral("org.freedesktop.systemd1.Manager") << QStringLiteral("Environment");
+    QDBusMessage rep = QDBusConnection::sessionBus().call(msg, QDBus::Block, 120);
+    if (rep.type() != QDBusMessage::ReplyMessage || rep.arguments().isEmpty()) {
+        return;
+    }
+    const QStringList envEntries = rep.arguments().first().value<QDBusVariant>().variant().toStringList();
+    if (envEntries.isEmpty()) {
+        return;
+    }
+
+    auto envChanged = [](const char* key, const std::string& val) -> bool {
+        const char* cur = std::getenv(key);
+        std::string curStr = cur ? std::string(cur) : std::string();
+        return curStr != val;
+    };
+
+    bool sessionChanged = false;
+    bool displayChanged = false;
+    const char* keys[] = {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"};
+    for (const QString& entry : envEntries) {
+        const int eq = entry.indexOf('=');
+        if (eq <= 0) continue;
+        const std::string k = entry.left(eq).toStdString();
+        const std::string v = entry.mid(eq + 1).toStdString();
+        for (const char* targetKey : keys) {
+            if (k == targetKey && envChanged(targetKey, v)) {
+                if (v.empty()) {
+                    ::unsetenv(targetKey);
+                } else {
+                    ::setenv(targetKey, v.c_str(), 1);
+                }
+                if (k == "DISPLAY") {
+                    displayChanged = true;
+                } else if (k != "XAUTHORITY") {
+                    sessionChanged = true;
+                }
+            }
+        }
+    }
+
+    if (displayChanged || sessionChanged) {
+        lastVerifiedX11Display_.clear();
+        const DesktopBackend prevBe = focusTracker_.activeBackend();
+        const std::string prevDisp = std::getenv("DISPLAY") ? std::getenv("DISPLAY") : "";
+        (void)prevDisp;
+        const DesktopBackend newBe = detectDesktopBackend(
+            std::getenv("XDG_CURRENT_DESKTOP") ? std::getenv("XDG_CURRENT_DESKTOP") : "",
+            std::getenv("XDG_SESSION_TYPE") ? std::getenv("XDG_SESSION_TYPE") : "",
+            std::getenv("HYPRLAND_INSTANCE_SIGNATURE") ? std::getenv("HYPRLAND_INSTANCE_SIGNATURE") : "",
+            std::getenv("SWAYSOCK") ? std::getenv("SWAYSOCK") : "",
+            std::getenv("WAYLAND_DISPLAY") ? std::getenv("WAYLAND_DISPLAY") : "",
+            std::getenv("DISPLAY") ? std::getenv("DISPLAY") : "");
+        if (sessionChanged || newBe != prevBe || newBe == DesktopBackend::X11) {
+            focusTracker_.startDesktopFocusMonitor();
+            updateCompositorMonitorFlags();
+            imBridgeUnavailable_ = false;
+            ensureWaylandImBridgeRunning();
+        }
+    }
+}
+
 void DaemonServer::runXkbWatchdogCheck(bool forceCheck) {
     if (xwayland_env::isIsolatedTestEnv()) {
         return;
     }
+    syncSessionEnvironmentFromSystemd();
     if (focusTracker_.activeBackend() == DesktopBackend::KWin && !focusTracker_.isKWinScriptLoaded()) {
         focusTracker_.registerKWinScript();
     }
-    bool needVerify = forceCheck || !xkbOverlayVerified_ || (capture_.xkbFallbackMethod() >= 0);
+    const bool wayland = XkbOverlay::isWaylandSession();
+    bool needVerify = forceCheck ||
+                      !xkbOverlayVerified_ ||
+                      (cachedXkbFallbackMethod_ >= 0) ||
+                      (capture_.xkbFallbackMethod() >= 0) ||
+                      !wayland;
     if (!XkbOverlay::isOverlayInstalled()) {
         std::string err;
         if (emitter_.xkbOverlay().installOverlayFiles("", &err)) {
@@ -792,11 +995,11 @@ void DaemonServer::runXkbWatchdogCheck(bool forceCheck) {
         needVerify = true;
     }
     if (needVerify) {
-        verifyAndEnsureXkbOverlay(true, false);
+        verifyAndEnsureXkbOverlay(true, false, forceCheck);
     }
 }
 
-void DaemonServer::verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFailure) {
+void DaemonServer::verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFailure, bool checkSlaveDevices) {
     auto setFallback = [&](int m) {
         cachedXkbFallbackMethod_ = m;
         if (useSysd_) {
@@ -848,7 +1051,7 @@ void DaemonServer::verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFail
     }
 
     std::string missing;
-    XkbLiveStatus status = XkbOverlay::probeX11KeymapStatus(&missing);
+    XkbLiveStatus status = XkbOverlay::probeX11KeymapStatus(&missing, checkSlaveDevices && !wayland);
     if (wayland && status == XkbLiveStatus::WaylandUnverifiedNoXDisplay &&
         (allowReload || overlayUpdatedOnStart_) && !waylandCompositorReloaded_ &&
         be != DesktopBackend::None) {
@@ -856,22 +1059,23 @@ void DaemonServer::verifyAndEnsureXkbOverlay(bool allowReload, bool notifyOnFail
         waylandCompositorReloaded_ = true;
         overlayUpdatedOnStart_ = false;
         missing.clear();
-        status = XkbOverlay::probeX11KeymapStatus(&missing);
+        status = XkbOverlay::probeX11KeymapStatus(&missing, false);
     }
     if (status == XkbLiveStatus::InactiveOverlayMissing && allowReload) {
+        lastXkbSelfApplyMs_ = steadyNowMs();
         if (wayland) {
             XkbOverlay::reloadCompositorXkb(hint);
             waylandCompositorReloaded_ = true;
             overlayUpdatedOnStart_ = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            if (XkbOverlay::probeX11KeymapStatus(&missing) == XkbLiveStatus::InactiveOverlayMissing) {
+            if (XkbOverlay::probeX11KeymapStatus(&missing, false) == XkbLiveStatus::InactiveOverlayMissing) {
                 XkbOverlay::applyX11XkbOverlay();
             }
         } else {
             XkbOverlay::applyX11XkbOverlay();
         }
         missing.clear();
-        status = XkbOverlay::probeX11KeymapStatus(&missing);
+        status = XkbOverlay::probeX11KeymapStatus(&missing, checkSlaveDevices && !wayland);
         if (status == XkbLiveStatus::VerifiedActive) {
             ++xkbAutoHealCount_;
         }
@@ -1016,7 +1220,7 @@ void DaemonServer::NotifyGnomePanelTray(bool active) {
 
 void DaemonServer::onImBridgeServiceUnregistered(const QString& /*serviceName*/) {
     imBridgeWatcher_.setWatchedServices(QStringList{});
-    capture_.setInputContext(false, false, false, false);
+    NotifyInputContext(false, false, false, false);
     gameModeMonitor_.setWaylandImState(false, false);
 }
 
@@ -1098,6 +1302,7 @@ QString DaemonServer::GetStatusJson() {
 }
 
 QString DaemonServer::RunDiagnostics() {
+    syncSessionEnvironmentFromSystemd();
     if (useSysd_) {
         SysdStatusSnapshot snap = fetchIoStatusSnapshot();
         return QString::fromStdString(buildDiagnosticsReport(
@@ -1359,7 +1564,7 @@ std::string DaemonServer::buildDiagnosticsReport(
             << (layout.empty() ? "(unknown)" : layout)
             << (variant.empty() ? "" : "(" + variant + ")") << "\n";
         std::string missing;
-        XkbLiveStatus xkbStatus = XkbOverlay::probeX11KeymapStatus(&missing);
+        XkbLiveStatus xkbStatus = XkbOverlay::probeX11KeymapStatus(&missing, !XkbOverlay::isWaylandSession());
         oss << "    - Trạng thái XKB Keymap thực tế: ";
         switch (xkbStatus) {
             case XkbLiveStatus::VerifiedActive:

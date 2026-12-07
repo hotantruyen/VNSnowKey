@@ -34,6 +34,6 @@
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
-## Wayland Input Method Protocol (`input-method-unstable-v1.xml`)
-- **Copyright**: `Copyright (c) 2012-2013 Intel Corporation`
-- **License**: Expat (MIT) License — see header in `src/im/input-method-unstable-v1.xml`.
+## Wayland Input Method Protocols (`input-method-unstable-v1.xml`, `input-method-unstable-v2.xml`)
+- **`input-method-unstable-v1.xml`**: `Copyright (c) 2012-2013 Intel Corporation`, Expat (MIT) License.
+- **`input-method-unstable-v2.xml`**: `Copyright (c) 2008-2018 Kristian Høgsberg, Intel Corporation, Collabora Ltd., Jan Arne Petersen, Red Hat Inc., Purism SPC`, Expat (MIT) License — see header in `src/im/input-method-unstable-v2.xml`.

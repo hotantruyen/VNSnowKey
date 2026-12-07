@@ -1,3 +1,12 @@
+vnsnowkey (3.0.1) unstable; urgency=medium
+
+  * Fix Hyprland GameMode: add zwp_input_method_manager_v2 support in vnsnowkey-im and auto-start on Hyprland/Sway, resolve Minecraft PID/xwayland via Hyprland activewindow JSON, suppress XWayland cursor interference on native Wayland windows, and require hidden-cursor confirmation on Hyprland/Sway XWayland so 3D WASD never locks.
+  * Fix X11 session-switch stale DISPLAY (#4): validate live /tmp/.X11-unix sockets, sync DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/XDG_SESSION_TYPE/XDG_CURRENT_DESKTOP from systemd --user Environment, and exit cleanly (0) on pure X11 server shutdown so systemd does not respawn between sessions.
+  * Fix X11/GNOME XKB overlay recovery (#3): subscribe to XkbNewKeyboardNotify and XkbMapNotify via XkbSelectEvents with 300ms debounce and keep pure X11 10s watchdog probing active.
+  * Fix X11 per-device keymap consistency (#2): compile overlay once to .xkm and apply to Core Keyboard and all XISlaveKeyboard devices via libXi, verify slave keymaps in diagnostics, and re-apply across all devices after USB hotplug settle.
+
+ -- VNSnowKey Contributors <vnsnowkey@localhost>  Mon, 07 Dec 2026 22:38:00 +0700
+
 vnsnowkey (3.0.0) unstable; urgency=medium
 
   * Privilege-Separated Input Architecture (vnsnowkey-sysd): isolate /dev/input/event* and /dev/uinput into a sandboxed system service running as dedicated 'vnsnowkey' user (ProtectHome=yes, PrivateNetwork=yes, CapabilityBoundingSet=, RestrictAddressFamilies=AF_UNIX, DevicePolicy=closed) with SO_PEERCRED, systemd-logind physical seat verification (Wayland, X11, and TTY-launched sessions), /proc/<pid>/exe path verification, and exclusive controller lock.

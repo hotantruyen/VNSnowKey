@@ -75,8 +75,12 @@ public:
     // Feed compositor-native cursor visibility (e.g. GNOME Meta.CursorTracker via D-Bus extension).
     void setDesktopCursorState(bool visible, bool hasSignal);
 
-    // Inform monitor when running on GNOME Shell so stuck-visible XFixes cursor images never trap 3D WASD.
+    // Inform monitor when running on GNOME Shell / Hyprland / Sway so stuck-visible XFixes cursor images never trap 3D WASD.
     void setCompositorIsGnome(bool isGnome);
+    void setCompositorNeedsHiddenCursorConfirm(bool needsConfirm);
+
+    // Feed compositor-reported XWayland vs Wayland-native focus state (e.g. Hyprland activewindow xwayland flag).
+    void setCompositorXWaylandActive(bool isXWayland, bool known);
 
     // Notify monitor about keystrokes inside GameMode chat to prevent transient pointer auto-hide
     // from dropping chat mode mid-word; pressing Enter/Esc clears grace immediately.
@@ -107,6 +111,9 @@ private:
     GameSignalSnapshot snapshot_;
     std::string activeAppClass_;
     bool isGnomeCompositor_ = false;
+    bool needsHiddenCursorConfirm_ = false;
+    bool compositorXWaylandKnown_ = false;
+    bool compositorIsXWayland_ = false;
     bool desktopEverSawHiddenCursor_ = false;
     bool x11EverSawHiddenCursor_ = false;
     bool sawCursorNotifyInSession_ = false;

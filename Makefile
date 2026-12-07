@@ -155,7 +155,7 @@ $(BUILD_DIR)/main_daemon.o: src/daemon/main_daemon.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/main_cli.o: src/cli/main_cli.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(BASE_CFLAGS) $(QT_CORE_CFLAGS) -c $< -o $@
 
-# Wayland Input Method bridge (zwp_input_method_v1)
+# Wayland Input Method bridge (zwp_input_method_v1 & zwp_input_method_manager_v2)
 $(BUILD_DIR)/input-method-unstable-v1-client-protocol.h: src/im/input-method-unstable-v1.xml | $(BUILD_DIR)
 	$(WAYLAND_SCANNER) client-header $< $@
 
@@ -165,7 +165,16 @@ $(BUILD_DIR)/input-method-unstable-v1-client-protocol.c: src/im/input-method-uns
 $(BUILD_DIR)/input-method-unstable-v1-client-protocol.o: $(BUILD_DIR)/input-method-unstable-v1-client-protocol.c $(BUILD_DIR)/input-method-unstable-v1-client-protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(IM_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main_im.o: src/im/main_im.cpp $(BUILD_DIR)/input-method-unstable-v1-client-protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/input-method-unstable-v2-client-protocol.h: src/im/input-method-unstable-v2.xml | $(BUILD_DIR)
+	$(WAYLAND_SCANNER) client-header $< $@
+
+$(BUILD_DIR)/input-method-unstable-v2-client-protocol.c: src/im/input-method-unstable-v2.xml | $(BUILD_DIR)
+	$(WAYLAND_SCANNER) private-code $< $@
+
+$(BUILD_DIR)/input-method-unstable-v2-client-protocol.o: $(BUILD_DIR)/input-method-unstable-v2-client-protocol.c $(BUILD_DIR)/input-method-unstable-v2-client-protocol.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(IM_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/main_im.o: src/im/main_im.cpp $(BUILD_DIR)/input-method-unstable-v1-client-protocol.h $(BUILD_DIR)/input-method-unstable-v2-client-protocol.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(IM_CFLAGS) -c $< -o $@
 
 # MOC generation
@@ -238,7 +247,7 @@ $(BUILD_DIR)/vnsnowkey: $(ENGINE_OBJS) $(CORE_IO_OBJS) $(SYS_IPC_OBJS) $(DAEMON_
 $(BUILD_DIR)/vnsnowkey-gui: $(ENGINE_OBJS) $(BUILD_DIR)/config.o $(BUILD_DIR)/xkb_overlay.o $(GUI_OBJS)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(BASE_LIBS) $(QT_GUI_LIBS) -o $@
 
-$(BUILD_DIR)/vnsnowkey-im: $(BUILD_DIR)/main_im.o $(BUILD_DIR)/input-method-unstable-v1-client-protocol.o
+$(BUILD_DIR)/vnsnowkey-im: $(BUILD_DIR)/main_im.o $(BUILD_DIR)/input-method-unstable-v1-client-protocol.o $(BUILD_DIR)/input-method-unstable-v2-client-protocol.o
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(IM_LIBS) -o $@
 
 $(BUILD_DIR)/test_bamboo_engine: $(BUILD_DIR)/test_bamboo_engine.o $(ENGINE_OBJS)

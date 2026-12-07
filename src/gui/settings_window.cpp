@@ -1175,7 +1175,7 @@ QWidget* SettingsWindow::createDiagnosticsPage() {
     diagBox->addWidget(diagnosticsOutputEdit_, 1);
 
     auto* botRow = new QHBoxLayout();
-    auto* verLbl = new QLabel(QStringLiteral("<b>VNSnowKey v3.0.0</b> (GPLv3) · Engine: BambooEngine Core (MIT)"), page);
+    auto* verLbl = new QLabel(QStringLiteral("<b>VNSnowKey v3.0.1</b> (GPLv3) · Engine: BambooEngine Core (MIT)"), page);
     auto* refreshDiagBtn = new QPushButton(QStringLiteral("Kiểm tra lại"), page);
     connect(refreshDiagBtn, &QPushButton::clicked, this, &SettingsWindow::onRefreshDiagnostics);
     botRow->addWidget(verLbl, 1);
@@ -1221,7 +1221,7 @@ QWidget* SettingsWindow::createAboutPage() {
     updateBox->setSpacing(8);
 
     auto* updateRow = new QHBoxLayout();
-    versionLabel_ = new QLabel(QStringLiteral("<b>Phiên bản hiện tại:</b> v3.0.0"), page);
+    versionLabel_ = new QLabel(QStringLiteral("<b>Phiên bản hiện tại:</b> v3.0.1"), page);
     checkUpdateBtn_ = new QPushButton(QStringLiteral("Kiểm tra bản cập nhật mới"), page);
     checkUpdateBtn_->setCursor(Qt::PointingHandCursor);
     connect(checkUpdateBtn_, &QPushButton::clicked, this, &SettingsWindow::onCheckUpdateClicked);
@@ -1902,7 +1902,7 @@ void SettingsWindow::onCheckUpdateClicked() {
         QJsonObject obj = doc.object();
         QString latestTag = obj.value(QStringLiteral("tag_name")).toString().trimmed();
         QString htmlUrl = obj.value(QStringLiteral("html_url")).toString().trimmed();
-        QString currentVer = QStringLiteral("3.0.0");
+        QString currentVer = QStringLiteral("3.0.1");
 
         if (latestTag.isEmpty()) {
             QMessageBox::information(
